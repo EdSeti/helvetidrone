@@ -597,7 +597,7 @@ async function fetchWeather(model) {
   const r0 = v => (v == null || isNaN(v)) ? null : Math.round(v);
   const outlook = [];
   for (let i = idx; i < Math.min(idx + 6, d.hourly.time.length); i++) {
-    outlook.push({ hour: d.hourly.time[i].slice(11,13),
+    outlook.push({ time: d.hourly.time[i], hour: d.hourly.time[i].slice(11,13),
       wind: r0(d.hourly.wind_speed_10m?.[i]), gusts: r0(d.hourly.wind_gusts_10m?.[i]),
       rain: r0(d.hourly.precipitation_probability?.[i]), temp: r0(d.hourly.temperature_2m?.[i]) });
   }
@@ -605,8 +605,29 @@ async function fetchWeather(model) {
            temp: r0(d.hourly.temperature_2m?.[idx]), outlook };
 }
 
+// V4.7: wind at 120 m AGL (open-category ceiling). MeteoSwiss ICON-CH has 10 m only,
+// so this comes from DWD ICON (D2 = 2.1 km, covers CH; seamless as fallback). Optional: failure → shown as "–".
+const WIND120_MODELS = ['dwd_icon_d2', 'dwd_icon_seamless', 'icon_seamless'];
+async function fetchWind120() {
+  for (const m of WIND120_MODELS) {
+    try {
+      const url=`https://api.open-meteo.com/v1/forecast?latitude=${lat()}&longitude=${lon()}&hourly=wind_speed_120m,wind_direction_120m&wind_speed_unit=kmh&models=${m}&forecast_days=2&timezone=Europe%2FZurich`;
+      const d=await getJSON(url);
+      const zn=zurichNow(), key=`${zn.date}T${String(zn.hour).padStart(2,'0')}`;
+      const idx=d.hourly.time.findIndex(t=>t.startsWith(key));
+      const v=d.hourly.wind_speed_120m?.[idx];
+      if (idx < 0 || v == null || isNaN(v)) throw new Error('no 120 m wind from ' + m);
+      const byTime = {};
+      d.hourly.time.forEach((t,i) => { const w=d.hourly.wind_speed_120m?.[i]; if (w != null && !isNaN(w)) byTime[t] = Math.round(w); });
+      return { speed: Math.round(v), dir: Math.round(d.hourly.wind_direction_120m?.[idx] ?? NaN), byTime, model: m };
+    } catch(e) { console.warn('[HelvetiDrone] 120 m wind model failed:', m, e); }
+  }
+  return null;
+}
+
 async function loadWeather() {
   const myRun = runId;
+  const w120P = fetchWind120(); // V4.7: runs in parallel with the main weather
   const card = document.getElementById('weather-card');
   card.innerHTML = '<div class="card-title">Weather</div><div class="msg">Loading&hellip;</div>';
   let res=null, src=null;
@@ -622,15 +643,20 @@ async function loadWeather() {
     return;
   }
   const {wind,gusts,dir,rain,temp,outlook}=res;
-  wx={wind,gusts,rain};
+  const w120 = await w120P;               // V4.7
+  if (myRun !== runId) return;
+  const wind120 = w120 ? w120.speed : null;
+  outlook.forEach(r => r.wind120 = w120 ? (w120.byTime[r.time] ?? null) : null);
+  wx={wind,gusts,rain,wind120};
   document.getElementById('wx-src').textContent = src;
   card.innerHTML=`
       <div class="card-title">Weather</div>
       <div class="metric-grid">
         <div class="metric"><div class="metric-label">Wind</div><div class="metric-value">${wind} <span class="metric-unit">km/h</span></div><div class="metric-sub">${degToCompass(dir)}</div></div>
+        <div class="metric"><div class="metric-label">Wind @ 120 m</div><div class="metric-value">${wind120 ?? '&ndash;'} <span class="metric-unit">km/h</span></div><div class="metric-sub">${w120 && !isNaN(w120.dir) ? degToCompass(w120.dir) + ' &middot; ' : ''}${w120 ? 'DWD ICON' : 'unavailable'}</div></div>
         <div class="metric"><div class="metric-label">Gusts</div><div class="metric-value">${gusts} <span class="metric-unit">km/h</span></div></div>
         <div class="metric"><div class="metric-label">Rain chance</div><div class="metric-value">${rain}<span class="metric-unit">%</span></div></div>
-        <div class="metric"><div class="metric-label">Temperature</div><div class="metric-value">${temp ?? '&ndash;'}<span class="metric-unit">&deg;C</span></div>${temp != null && temp <= 5 ? '<div class="metric-sub">Cold: expect shorter battery life</div>' : ''}</div>
+        <div class="metric" style="grid-column: span 2"><div class="metric-label">Temperature</div><div class="metric-value">${temp ?? '&ndash;'}<span class="metric-unit">&deg;C</span></div>${temp != null && temp <= 5 ? '<div class="metric-sub">Cold: expect shorter battery life</div>' : ''}</div>
       </div>
       ${outlookHTML(outlook)}
       <p class="timestamp">${esc(src)} &middot; ${nowTime()}</p>`;
@@ -646,6 +672,7 @@ function outlookHTML(rows) {
   return `<table class="outlook">
     <tr><th class="rowlbl">Next hours</th>${rows.map(r=>`<th>${r.hour}h</th>`).join('')}</tr>
     ${row('Wind', 'wind', 25, 40)}
+    ${rows.some(r=>r.wind120!=null) ? row('120 m', 'wind120', 25, 40) : ''}
     ${row('Gusts', 'gusts', 35, 50)}
     ${row('Rain', 'rain', 30, 60, '%')}
     ${row('Temp', 'temp', null, null, '°')}
@@ -759,6 +786,7 @@ function tryStatus() {
   if (airFailed && (wxFailed || !wx)) { setStatus('yellow','UNKNOWN','Could not load data. Check official sources.'); return; }
   if (airFailed) { setStatus('yellow','CAUTION','Airspace data unavailable &mdash; check map.geo.admin.ch'); return; }
   const{wind,gusts,rain}= wx || {wind:0,gusts:0,rain:0};
+  const w120 = (wx && wx.wind120 != null) ? wx.wind120 : 0; // V4.7: same wind limits at 120 m
   // V4: only zones at the exact point count, and only by their severity
   const hereZ = zones.filter(r=>r._here).map(r=>r._z);
   const redZ = hereZ.filter(z=>z.level==='red');
@@ -766,17 +794,19 @@ function tryStatus() {
   // V4.3: a NO-GO zone whose edge is very close → caution (GPS error, drift, flying towards it)
   const closeRed = zones.filter(r=>!r._here && r._z.level==='red' && r._d <= NEAR_WARN_M).sort((p,q)=>p._d-q._d)[0];
   let cls='green',label='GO',reason='All clear for this location';
-  if(wind>40||gusts>50||rain>60||redZ.length){
+  if(wind>40||w120>40||gusts>50||rain>60||redZ.length){
     cls='red';label='NO-GO';
     if(redZ.length) reason=esc(redZ[0].name)+': '+esc(redZ[0].text || 'permit required');
     else if(wind>40) reason='Wind too high: '+wind+' km/h';
+    else if(w120>40) reason='Wind at 120 m too high: '+w120+' km/h';
     else if(gusts>50) reason='Gusts too high: '+gusts+' km/h';
     else reason='High rain probability: '+rain+'%';
-  } else if(wind>25||gusts>35||rain>30||yelZ.length||closeRed){
+  } else if(wind>25||w120>25||gusts>35||rain>30||yelZ.length||closeRed){
     cls='yellow';label='CAUTION';
     if(closeRed) reason=esc(closeRed._z.name)+' (no-go) is '+Math.round(closeRed._d)+' m away';
     else if(yelZ.length) reason=esc(yelZ[0].name)+': '+esc(yelZ[0].note || yelZ[0].text || 'conditions apply');
     else if(wind>25) reason='Wind elevated: '+wind+' km/h';
+    else if(w120>25) reason='Wind at 120 m elevated: '+w120+' km/h';
     else if(gusts>35) reason='Gusts elevated: '+gusts+' km/h';
     else reason='Rain possible: '+rain+'%';
   }
