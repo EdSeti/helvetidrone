@@ -187,6 +187,22 @@ body { background: var(--bg-app); transition: background .25s; }
 .outlook td.ca { color: var(--ca-label); font-weight: 600; }
 .outlook td.no { color: var(--no-label); font-weight: 700; }
 .btn-gps:disabled { opacity: .7; }
+/* V4.8: decoded DABS */
+.dabs-meta { font-size: 11px; color: var(--text-tertiary); margin: -4px 0 8px; }
+.dabs-tabs { display: flex; gap: 6px; margin-bottom: 8px; }
+.dabs-tabs button { flex: 1; font-size: 12px; padding: 6px; border-radius: 6px; border: 0.5px solid var(--border); background: var(--bg-secondary); color: var(--text-secondary); cursor: pointer; }
+.dabs-tabs button.on { background: #1565c0; color: #fff; border-color: #1565c0; }
+.dabs-item { padding: 10px 0; border-bottom: 0.5px solid var(--border-light); }
+.dabs-item:last-child { border-bottom: none; }
+.dabs-item .t { font-size: 13px; font-weight: 600; color: var(--text-primary); }
+.dabs-item .l { font-size: 12px; color: var(--text-secondary); margin-top: 3px; line-height: 1.5; }
+.dabs-item .you { font-size: 12px; font-weight: 600; margin-top: 4px; }
+.dabs-item .you.in  { color: var(--no-label); }
+.dabs-item .you.out { color: var(--go-label); }
+.dabs-item details { margin-top: 4px; }
+.dabs-item summary { font-size: 11px; color: var(--text-tertiary); cursor: pointer; }
+.dabs-item pre { font-size: 10px; white-space: pre-wrap; color: var(--text-tertiary); margin-top: 4px; font-family: ui-monospace, monospace; }
+.dabs-off { font-size: 12px; color: var(--text-tertiary); margin-bottom: 10px; }
 
 /* ── Misc ── */
 .timestamp { font-size: 11px; color: var(--text-tertiary); margin-top: 10px; }
@@ -288,6 +304,7 @@ body { background: var(--bg-app); transition: background .25s; }
 
   <div class="card">
     <div class="card-title">DABS &mdash; Daily Airspace Bulletin</div>
+    <div id="dabs-decoded"><div class="dabs-off">Loading decoded bulletin&hellip;</div></div>
     <a class="dabs-btn"          href="https://www.skybriefing.com/o/dabs?today"    target="_blank">Today's DABS &rarr; Skybriefing</a>
     <a class="dabs-btn tomorrow" id="dabs-tomorrow" href="https://www.skybriefing.com/o/dabs?tomorrow" target="_blank">Tomorrow's DABS &rarr; Skybriefing</a>
     <p class="timestamp">Always verify manually before flying. Things change.</p>
@@ -403,6 +420,7 @@ window.addEventListener('load', () => {
   document.getElementById('inp-lon').value = Number(start[1]).toFixed(4);
   initMap(start[0], start[1]);
   updateDabs(); setInterval(updateDabs, 60000); // V4.5
+  loadDabs(); // V4.8
 });
 
 function updateMapPin() {
@@ -491,6 +509,7 @@ function polyColors(level, nearby) {
 }
 
 function redrawZones() {
+  drawDabs(); // V4.8: DABS areas follow the theme too
   if (!zones || !map) return;
   zoneLayers.forEach(l => map.removeLayer(l));
   zoneLayers = [];
@@ -570,7 +589,7 @@ function runChecks() {
   zoneLayers=[];
   document.getElementById('zone-panel').style.display='none';
   setStatus('idle','&mdash;','Loading&hellip;');
-  loadWeather(); loadAirspace();
+  loadWeather(); loadAirspace(); loadDabs(); // V4.8
 }
 
 // V4: MeteoSwiss ICON-CH first, DWD ICON as fallback; the label shows which one actually answered
@@ -810,8 +829,205 @@ function tryStatus() {
     else if(gusts>35) reason='Gusts elevated: '+gusts+' km/h';
     else reason='Rain possible: '+rain+'%';
   }
+  // V4.8: DABS areas at your point (today's bulletin)
+  const dh = dabsHits();
+  if (dh.now && cls !== 'red') { cls='red'; label='NO-GO'; reason='DABS '+esc(dh.now.title)+' active now ('+dh.now.when+')'; }
+  else if (dh.later && cls === 'green') { cls='yellow'; label='CAUTION'; reason='DABS '+esc(dh.later.title)+' active '+dh.later.when; }
+  else if (dh.textOnly && cls === 'green') { cls='yellow'; label='CAUTION'; reason='DABS: '+esc(dh.textOnly.title)+' (see bulletin)'; }
   if (wxFailed && cls==='green') { cls='yellow'; label='CAUTION'; reason='Weather unavailable &mdash; check before flying'; }
+  if (cls==='green' && dabsErr && !dabsDays().length) reason='All clear &mdash; DABS not checked (decoder offline)'; // V4.8
   setStatus(cls,label,reason);
+}
+
+// ── V4.8: DABS decoder (data from Pihole4B via Tailscale) ──────────
+const DABS_URL = 'https://piholeraspi4b.taila63648.ts.net/dabs.json';
+let dabsDoc = null, dabsDay = 0, dabsLayers = [], dabsErr = null;
+
+// NOTAM shorthand → plain English (longest phrases first). Unknown words are left as they are.
+const DABS_ABBR = [
+  ['HEL EMERG MEDICAL SER (HEMS)','rescue helicopters (HEMS)'], ['HEL EMERG MEDICAL SER','rescue helicopters'],
+  ['UNMANNED ACFT FLT','drone flights'], ['UNMANNED ACFT FLTS','drone flights'],
+  ['ENTRY PROHIBITED','no entry'], ['DUE TO','because of'], ['WI AREA','within the area'],
+  ['WI AIRSPACE','within airspace'], ['WILL TAKE PLACE','will take place'],
+  ['TEMPO','temporary'], ['R-AREA','restricted area'], ['D-AREA','danger area'], ['P-AREA','prohibited area'],
+  ['TRA','temporary reserved area'], ['TSA','temporary segregated area'], ['CTR','control zone'], ['TMA','terminal area'],
+  ['ACFT','aircraft'], ['FLT','flight'], ['FLTS','flights'], ['HEL','helicopter'], ['MIL','military'], ['CIV','civil'],
+  ['NGT','night'], ['PJE','parachute jumping'], ['VCY','vicinity'], ['TFC','traffic'], ['INFO','information'],
+  ['AVBL','available'], ['ACT','active'], ['EXC','except'], ['CTC','contact'], ['WI','within'], ['BTN','between'],
+  ['BLW','below'], ['ABV','above'], ['REF','see'], ['OPS','operations'], ['UNMANNED ACFT','drones'],
+  ['UA','drone'], ['UAS','drones'], ['RPAS','drones'], ['OBST','obstacle'], ['LGT','lit'], ['U/S','out of service'],
+  ['RWY','runway'], ['AD','aerodrome'], ['GND','ground'], ['SFC','surface'], ['AMSL','above sea level'],
+  ['AGL','above ground'], ['UNL','unlimited'], ['DLY','daily'], ['SR','sunrise'], ['SS','sunset'],
+  ['FREQ','frequency'], ['PSN','position'], ['HGT','height'], ['ELEV','elevation'], ['NM','nautical miles'],
+  ['ESTABLISHED','set up'], ['SER','service'], ['EMERG','emergency'], ['INTENSE','heavy']
+].sort((a,b) => b[0].length - a[0].length);
+
+function decodeNotam(t, keepNames) {
+  // drop long coordinate lists — they're drawn on the map instead
+  let s = ' ' + t.replace(/(\d{6}[NS]\s?\d{7}[EW]\s*){2,}/g, '[area on map] ').replace(/\(\d{6}[NS]\d{7}[EW] RADIUS ([\d.]+)NM\)/g, '') + ' ';
+  for (const [a, b] of DABS_ABBR) {
+    const re = new RegExp('(^|[\\s,.(:])' + a.replace(/[.*+?^${}()|[\]\\/-]/g, '\\$&') + '(?=[\\s,.):]|$)', 'g');
+    s = s.replace(re, (m, p) => p + b);
+  }
+  s = s.trim().toLowerCase().replace(/\s+/g, ' ').replace(/\s+([.,])/g, '$1');
+  // put names back in proper case (lower-casing the NOTAM "shouting" would flatten them)
+  for (const w of ['HEMS', 'ATC', 'VFR', 'IFR', 'UTC', ...(keepNames || [])]) {
+    const proper = (/^[A-Z]{2,5}$/.test(w) || /\d/.test(w)) ? w : w.charAt(0).toUpperCase() + w.slice(1).toLowerCase();
+    s = s.replace(new RegExp('\\b' + w.toLowerCase() + '\\b', 'g'), proper);
+  }
+  s = s.replace(/\bswitzerland\b/g, 'Switzerland');
+  return s.replace(/(^|[.!?]\s+)([a-z])/g, (m, p, c) => p + c.toUpperCase());
+}
+
+function dabsNames(e) {
+  const n = [];
+  const m = e.text.match(/\b(?:R-AREA|D-AREA|P-AREA|TRA|TSA)\s+(?:(LS[A-Z]\d+[A-Z]?)\s+)?([A-ZÄÖÜ][A-ZÄÖÜ\-]+)\b/);
+  if (m) { if (m[1]) n.push(m[1]); n.push(m[2]); }
+  for (const x of e.text.matchAll(/\bLS[A-Z]\d+[A-Z]?\b/g)) n.push(x[0]); // area codes like LSD12
+  for (const x of e.text.matchAll(/\b(?:AROUND|NEAR|AT|ON|OVER)\s+([A-ZÄÖÜ]{4,})\b/g)) n.push(x[1]);
+  return n.filter(w => !/^(THE|AREA|GROUND|REQUEST)$/.test(w));
+}
+
+function dabsTitle(e) {
+  const m = e.text.match(/\b(R-AREA|D-AREA|P-AREA|TRA|TSA)\s+(?:LS[A-Z]\d+[A-Z]?\s+)?([A-ZÄÖÜ][A-ZÄÖÜ\-]+)\b/);
+  const kind = m ? {'R-AREA':'Restricted area','D-AREA':'Danger area','P-AREA':'Prohibited area','TRA':'Reserved area','TSA':'Segregated area'}[m[1]] : null;
+  const name = m ? m[2].charAt(0) + m[2].slice(1).toLowerCase() : null;
+  // no named area → first clause of the decoded text (e.g. "Military night flight with drones…")
+  const fallback = decodeNotam(e.text.split(/[,.]/)[0], dabsNames(e));
+  const short = fallback.length > 52 ? fallback.slice(0, 50).replace(/\s\S*$/, '') + '…' : fallback;
+  return (name ? name + ' — ' + kind + (e.area ? ' ' + e.area : '') : (e.area ? e.area + ' — ' + short : short)) + (e.id ? ' (' + e.id + ')' : '');
+}
+
+function utcToLocal(dateStr, hhmm, nextDay) {
+  const d = new Date(Date.UTC(+dateStr.slice(0,4), +dateStr.slice(5,7)-1, +dateStr.slice(8,10) + (nextDay?1:0), +hhmm.slice(0,2), +hhmm.slice(2,4)));
+  return d;
+}
+function fmtLocal(d) { return d.toLocaleTimeString('en-CH', { hour:'2-digit', minute:'2-digit', timeZone:'Europe/Zurich' }); }
+function dabsWindows(day, e) {
+  return (e.times_utc || []).map(t => {
+    const a = utcToLocal(day.date, t.from), b = utcToLocal(day.date, t.to, t.to <= t.from);
+    return { a, b };
+  });
+}
+function fmtLimit(txt, m) {
+  if (!txt) return '?';
+  if (/^(GND|SFC)$/.test(txt)) return 'ground';
+  const fl = txt.match(/FL\s?(\d+)/);
+  if (fl) return txt.replace(/\s/g,'') + ' (≈' + Math.round(+fl[1] * 100 * 0.3048) + ' m)';
+  return txt.replace(/\s*\/\s*/, ' / ') + ' above sea level';
+}
+
+// distance from the pin to the area (0 = inside); polygon if given, else centre + radius
+function dabsDist(e) {
+  const la = lat(), lo = lon();
+  if (e.polygon) return distToZoneM(la, lo, { rings: [e.polygon.map(([y,x]) => [x,y])] });
+  if (e.center && e.radius_km) {
+    const kx = 111320 * Math.cos(la * Math.PI/180), ky = 110574;
+    const d = Math.hypot((e.center[1]-lo)*kx, (e.center[0]-la)*ky) - e.radius_km*1000;
+    return Math.max(0, d);
+  }
+  return null;
+}
+
+async function loadDabs() {
+  const myRun = runId;
+  try {
+    const res = await fetch(DABS_URL, { cache: 'no-store' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const doc = await res.json();
+    if (myRun !== runId) return;
+    dabsDoc = doc; dabsErr = null;
+  } catch(e) {
+    if (myRun !== runId) return;
+    console.warn('[HelvetiDrone] DABS decoder unavailable:', e);
+    dabsErr = e; // keep any previously loaded bulletin
+  }
+  renderDabs(); drawDabs(); tryStatus();
+}
+
+function dabsDays() {
+  const today = zurichNow().date;
+  return (dabsDoc && dabsDoc.days || []).filter(d => d.date >= today).sort((a,b) => a.date < b.date ? -1 : 1);
+}
+
+function renderDabs() {
+  const box = document.getElementById('dabs-decoded');
+  if (!box) return;
+  const days = dabsDays();
+  if (!days.length) {
+    box.innerHTML = `<div class="dabs-off">${dabsErr ? 'Decoded bulletin unavailable &mdash; is Tailscale on? (Pihole4B unreachable)' : 'No bulletin published yet.'}</div>`;
+    return;
+  }
+  if (dabsDay >= days.length) dabsDay = 0;
+  const day = days[dabsDay], today = zurichNow().date;
+  const tabs = days.length > 1 ? `<div class="dabs-tabs">${days.map((d,i) =>
+    `<button class="${i===dabsDay?'on':''}" onclick="dabsDay=${i};renderDabs();drawDabs()">${d.date===today?'Today':'Tomorrow'} (V${d.version})</button>`).join('')}</div>` : '';
+  const item = (e, onChart) => {
+    const w = dabsWindows(day, e).map(x => fmtLocal(x.a) + '–' + fmtLocal(x.b)).join(', ');
+    const dist = dabsDist(e);
+    const you = dist == null ? '' : dist === 0
+      ? `<div class="you in">⛔ Your pin is inside this area</div>`
+      : `<div class="you out">✅ Your pin is outside &mdash; ${dist < 1000 ? Math.round(dist)+' m' : (dist/1000).toFixed(1)+' km'} away</div>`;
+    return `<div class="dabs-item">
+      <div class="t">${e.new ? '🆕 ' : ''}${esc(dabsTitle(e))}</div>
+      <div class="l">🕗 ${esc(w || 'see text')} (Swiss time)<br>
+        ⬆️ ${esc(fmtLimit(e.lower))} → ${esc(fmtLimit(e.upper))}${e.radius_km ? ' &middot; radius ' + e.radius_km + ' km' : ''}${onChart ? '' : ' &middot; <i>text only, not on chart</i>'}<br>
+        ${esc(decodeNotam(e.text, dabsNames(e)))}</div>
+      ${you}
+      <details><summary>Original NOTAM</summary><pre>${esc(e.raw || e.text)}</pre></details>
+    </div>`;
+  };
+  const shown = (day.shown || []).map(e => item(e, true)).join('');
+  const text  = (day.not_shown || []).map(e => item(e, false)).join('');
+  const gen = day.generated_utc ? ' &middot; generated ' + esc(day.generated_utc) + ' UTC' : '';
+  box.innerHTML = `${tabs}<div class="dabs-meta">Version ${day.version}${gen}${dabsErr ? ' &middot; <b>offline &mdash; showing last loaded</b>' : ''}</div>
+    ${shown || text ? shown + text : '<div class="clear-msg">No DABS entries for this day</div>'}
+    <p class="timestamp">Decoded automatically from the SHV/FSVL DABS archive &mdash; always check the original.</p>`;
+}
+
+function drawDabs() {
+  if (!map) return;
+  dabsLayers.forEach(l => map.removeLayer(l)); dabsLayers = [];
+  const days = dabsDays(); if (!days.length) return;
+  const day = days[Math.min(dabsDay, days.length - 1)];
+  (day.shown || []).forEach(e => {
+    const style = { ...polyColors('red'), fillRule:'evenodd' };
+    let layer = null;
+    if (e.polygon) layer = L.polygon(e.polygon, style);
+    else if (e.center && e.radius_km && e.radius_km < 60) layer = L.circle(e.center, { ...style, radius: e.radius_km * 1000 });
+    if (!layer) return;
+    layer.addTo(map).on('click', ev => {
+      L.DomEvent.stopPropagation(ev);
+      document.getElementById('zone-panel').className = 'red';
+      document.getElementById('zp-name').textContent = 'DABS: ' + dabsTitle(e);
+      document.getElementById('zp-reason').textContent = dabsWindows(day, e).map(x => fmtLocal(x.a) + '–' + fmtLocal(x.b)).join(', ') + ' · ' + fmtLimit(e.lower) + ' → ' + fmtLimit(e.upper);
+      document.getElementById('zp-desc').textContent = decodeNotam(e.text, dabsNames(e));
+      document.getElementById('zone-panel').style.display = 'block';
+    });
+    dabsLayers.push(layer);
+  });
+}
+
+// today's entries that cover the pin: active now / later today / text-only (e.g. nationwide)
+function dabsHits() {
+  const out = { now:null, later:null, textOnly:null };
+  const today = zurichNow().date;
+  const day = (dabsDoc && dabsDoc.days || []).find(d => d.date === today);
+  if (!day) return out;
+  const nowT = Date.now();
+  for (const [list, onChart] of [[day.shown || [], true], [day.not_shown || [], false]]) {
+    for (const e of list) {
+      if (dabsDist(e) !== 0) continue;
+      const wins = dabsWindows(day, e);
+      const cur = wins.find(w => nowT >= w.a && nowT <= w.b);
+      const next = wins.find(w => nowT < w.a);
+      const title = dabsTitle(e);
+      if (!onChart) { if ((cur || next) && !out.textOnly) out.textOnly = { title }; continue; }
+      if (cur && !out.now) out.now = { title, when: fmtLocal(cur.a) + '–' + fmtLocal(cur.b) };
+      else if (next && !out.later) out.later = { title, when: 'from ' + fmtLocal(next.a) };
+    }
+  }
+  return out;
 }
 
 function setStatus(cls,label,reason){
