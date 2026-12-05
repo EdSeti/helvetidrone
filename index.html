@@ -195,6 +195,9 @@ body { background: var(--bg-app); transition: background .25s; }
 .disclaimer { font-size: 11px; color: var(--text-tertiary); text-align: center; margin-top: 1rem; line-height: 1.6; padding-bottom: 2rem; }
 
 /* ── Leaflet dark overrides ── */
+/* V4.6: dark map = OSM tiles inverted + hue-rotated back so water stays blue-ish */
+[data-theme="dark"] .leaflet-tile-pane { filter: invert(1) hue-rotate(180deg) brightness(.9) contrast(.9) saturate(.6); }
+[data-theme="dark"] #map { background: #1e293b; }
 [data-theme="dark"] .leaflet-control-zoom a { background: #1e293b; color: #e2e8f0; border-color: #334155; }
 [data-theme="dark"] .leaflet-control-zoom a:hover { background: #334155; }
 [data-theme="dark"] .leaflet-bar { border-color: #334155 !important; box-shadow: none; }
@@ -336,7 +339,10 @@ let tileLayer = null;
 
 const TILES = {
   light: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
-  dark:  'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png'
+  // V4.6: CARTO now watermarks keyless tiles ("API KEY REQUIRED") → dark mode uses the same OSM tiles,
+  // darkened on-device by a CSS filter on the tile pane (zones + pin are in other panes, so they keep their colours)
+  dark:  'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png'
+  // was: 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png'
 };
 
 // V4.5: a theme you picked with the button is remembered; otherwise follow the phone's setting
