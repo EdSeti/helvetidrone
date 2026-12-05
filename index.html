@@ -177,6 +177,16 @@ body { background: var(--bg-app); transition: background .25s; }
 /* ── DABS ── */
 .dabs-btn { display: block; text-align: center; padding: 11px 12px; font-size: 13px; font-weight: 600; color: #fff; background: #1565c0; border-radius: 8px; text-decoration: none; margin-bottom: 8px; }
 .dabs-btn.tomorrow { background: #0277bd; margin-bottom: 0; }
+/* V4.5: tomorrow's DABS not published yet (before 16:00) */
+.dabs-btn.locked { background: var(--idle-bg); color: var(--text-tertiary); pointer-events: none; border: 0.5px dashed var(--border); }
+/* V4.5: next-hours outlook */
+.outlook { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 12px; }
+.outlook th { font-weight: 500; color: var(--text-tertiary); text-align: center; padding: 3px 0; font-size: 11px; }
+.outlook td { text-align: center; padding: 5px 0; color: var(--text-primary); border-top: 0.5px solid var(--border-light); }
+.outlook td.rowlbl, .outlook th.rowlbl { text-align: left; color: var(--text-secondary); font-size: 11px; }
+.outlook td.ca { color: var(--ca-label); font-weight: 600; }
+.outlook td.no { color: var(--no-label); font-weight: 700; }
+.btn-gps:disabled { opacity: .7; }
 
 /* ── Misc ── */
 .timestamp { font-size: 11px; color: var(--text-tertiary); margin-top: 10px; }
@@ -276,7 +286,7 @@ body { background: var(--bg-app); transition: background .25s; }
   <div class="card">
     <div class="card-title">DABS &mdash; Daily Airspace Bulletin</div>
     <a class="dabs-btn"          href="https://www.skybriefing.com/o/dabs?today"    target="_blank">Today's DABS &rarr; Skybriefing</a>
-    <a class="dabs-btn tomorrow" href="https://www.skybriefing.com/o/dabs?tomorrow" target="_blank">Tomorrow's DABS &rarr; Skybriefing</a>
+    <a class="dabs-btn tomorrow" id="dabs-tomorrow" href="https://www.skybriefing.com/o/dabs?tomorrow" target="_blank">Tomorrow's DABS &rarr; Skybriefing</a>
     <p class="timestamp">Always verify manually before flying. Things change.</p>
   </div>
 
@@ -329,7 +339,10 @@ const TILES = {
   dark:  'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png'
 };
 
-if (window.matchMedia('(prefers-color-scheme: dark)').matches) {
+// V4.5: a theme you picked with the button is remembered; otherwise follow the phone's setting
+let savedTheme = null;
+try { savedTheme = localStorage.getItem('hd_theme'); } catch(e) {}
+if (savedTheme === 'dark' || (!savedTheme && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
   html.dataset.theme = 'dark';
   themeBtn.textContent = '☀️';
 }
@@ -340,6 +353,7 @@ function toggleTheme() {
   themeBtn.textContent = dark ? '🌙' : '☀️';
   swapTiles(dark ? 'light' : 'dark');
   redrawZones(); // re-draw polygons with correct dark/light colours
+  try { localStorage.setItem('hd_theme', html.dataset.theme); } catch(e) {} // V4.5
 }
 
 function swapTiles(mode) {
@@ -372,7 +386,18 @@ function initMap(la, lo) {
   }
 }
 
-window.addEventListener('load', () => initMap(47.3769, 8.5417));
+// V4.5: open on the last checked location (falls back to Zürich HB)
+window.addEventListener('load', () => {
+  let start = [47.3769, 8.5417];
+  try {
+    const s = JSON.parse(localStorage.getItem('hd_last_loc') || 'null');
+    if (s && isFinite(s[0]) && isFinite(s[1])) start = s;
+  } catch(e) {}
+  document.getElementById('inp-lat').value = Number(start[0]).toFixed(4);
+  document.getElementById('inp-lon').value = Number(start[1]).toFixed(4);
+  initMap(start[0], start[1]);
+  updateDabs(); setInterval(updateDabs, 60000); // V4.5
+});
 
 function updateMapPin() {
   const la = parseFloat(document.getElementById('inp-lat').value);
@@ -382,19 +407,48 @@ function updateMapPin() {
 
 function useGPS() {
   if (!navigator.geolocation) { alert('Geolocation not supported. Enter coordinates manually.'); return; }
+  // V4.5: show progress, give up after 15 s, and say why it failed
+  const btn = document.querySelector('.btn-gps');
+  const label = btn.innerHTML;
+  btn.disabled = true; btn.innerHTML = 'Locating&hellip;';
+  const done = () => { btn.disabled = false; btn.innerHTML = label; };
   navigator.geolocation.getCurrentPosition(
     p => {
+      done();
       document.getElementById('inp-lat').value = p.coords.latitude.toFixed(4);
       document.getElementById('inp-lon').value = p.coords.longitude.toFixed(4);
       updateMapPin(); runChecks();
     },
-    () => alert('Could not get GPS. Enter coordinates manually.')
+    err => {
+      done();
+      const why = { 1:'Location permission is blocked for this app/site.',
+                    2:'Position unavailable (no GPS fix).',
+                    3:'GPS took longer than 15 seconds.' }[err && err.code] || 'Unknown error.';
+      alert('Could not get GPS. ' + why + ' Enter coordinates manually or tap the map.');
+    },
+    { enableHighAccuracy:true, timeout:15000, maximumAge:60000 }
   );
+}
+
+// V4.5: Swiss time helpers (the phone may be set to another zone)
+function zurichNow() {
+  // "2026-12-05 11:42:07" → [date, hour, minute]
+  const t = new Date().toLocaleString('sv-SE', { timeZone:'Europe/Zurich' });
+  return { date: t.slice(0,10), hour: parseInt(t.slice(11,13)), min: parseInt(t.slice(14,16)) };
+}
+
+// V4.5: BAZL publishes the next day's DABS at 16:00 → lock the button before that
+function updateDabs() {
+  const a = document.getElementById('dabs-tomorrow');
+  if (!a) return;
+  const locked = zurichNow().hour < 16;
+  a.classList.toggle('locked', locked);
+  a.innerHTML = locked ? 'Tomorrow&rsquo;s DABS &mdash; published at 16:00' : 'Tomorrow&rsquo;s DABS &rarr; Skybriefing';
 }
 
 function lat() { return parseFloat(document.getElementById('inp-lat').value); }
 function lon() { return parseFloat(document.getElementById('inp-lon').value); }
-function nowTime() { return new Date().toLocaleTimeString('en-CH',{hour:'2-digit',minute:'2-digit'}); }
+function nowTime() { return new Date().toLocaleTimeString('en-CH',{hour:'2-digit',minute:'2-digit',timeZone:'Europe/Zurich'}); } // V4.5: always Swiss time
 function degToCompass(d) { return ['N','NE','E','SE','S','SW','W','NW'][Math.round(d/45)%8]; }
 
 // V4: escape any text that comes from an API before it goes into innerHTML
@@ -504,6 +558,7 @@ function drawZonePolygons(zoneList) {
 
 function runChecks() {
   runId++; wxFailed=false; airFailed=false;
+  if (isFinite(lat()) && isFinite(lon())) { try { localStorage.setItem('hd_last_loc', JSON.stringify([lat(), lon()])); } catch(e) {} } // V4.5
   wx=null; zones=null;
   zoneLayers.forEach(l => map.removeLayer(l));
   zoneLayers=[];
@@ -519,10 +574,12 @@ const WX_MODELS = [
 ];
 
 async function fetchWeather(model) {
-  const url=`https://api.open-meteo.com/v1/forecast?latitude=${lat()}&longitude=${lon()}&hourly=wind_speed_10m,wind_direction_10m,wind_gusts_10m,precipitation_probability&wind_speed_unit=kmh&models=${model}&forecast_days=1&timezone=Europe%2FZurich`;
+  // V4.5: + temperature, 2 days so the outlook still works late in the evening
+  const url=`https://api.open-meteo.com/v1/forecast?latitude=${lat()}&longitude=${lon()}&hourly=wind_speed_10m,wind_direction_10m,wind_gusts_10m,precipitation_probability,temperature_2m&wind_speed_unit=kmh&models=${model}&forecast_days=2&timezone=Europe%2FZurich`;
   const d=await getJSON(url);
-  const h=new Date().getHours();
-  const idx=Math.max(0,d.hourly.time.findIndex(t=>parseInt(t.slice(11,13))===h));
+  // V4.5: match the current Swiss date+hour (was: phone's hour, first match only)
+  const zn=zurichNow(), key=`${zn.date}T${String(zn.hour).padStart(2,'0')}`;
+  const idx=Math.max(0,d.hourly.time.findIndex(t=>t.startsWith(key)));
   const raw={
     wind: d.hourly.wind_speed_10m?.[idx],
     gusts:d.hourly.wind_gusts_10m?.[idx],
@@ -530,7 +587,16 @@ async function fetchWeather(model) {
     rain: d.hourly.precipitation_probability?.[idx]
   };
   if (Object.values(raw).some(v => v == null || isNaN(v))) throw new Error('missing values from ' + model);
-  return { wind:Math.round(raw.wind), gusts:Math.round(raw.gusts), dir:Math.round(raw.dir), rain:Math.round(raw.rain) };
+  // V4.5: next 6 hours (missing values shown as –, they don't fail the model)
+  const r0 = v => (v == null || isNaN(v)) ? null : Math.round(v);
+  const outlook = [];
+  for (let i = idx; i < Math.min(idx + 6, d.hourly.time.length); i++) {
+    outlook.push({ hour: d.hourly.time[i].slice(11,13),
+      wind: r0(d.hourly.wind_speed_10m?.[i]), gusts: r0(d.hourly.wind_gusts_10m?.[i]),
+      rain: r0(d.hourly.precipitation_probability?.[i]), temp: r0(d.hourly.temperature_2m?.[i]) });
+  }
+  return { wind:Math.round(raw.wind), gusts:Math.round(raw.gusts), dir:Math.round(raw.dir), rain:Math.round(raw.rain),
+           temp: r0(d.hourly.temperature_2m?.[idx]), outlook };
 }
 
 async function loadWeather() {
@@ -549,7 +615,7 @@ async function loadWeather() {
     wxFailed = true; tryStatus();
     return;
   }
-  const {wind,gusts,dir,rain}=res;
+  const {wind,gusts,dir,rain,temp,outlook}=res;
   wx={wind,gusts,rain};
   document.getElementById('wx-src').textContent = src;
   card.innerHTML=`
@@ -558,9 +624,26 @@ async function loadWeather() {
         <div class="metric"><div class="metric-label">Wind</div><div class="metric-value">${wind} <span class="metric-unit">km/h</span></div><div class="metric-sub">${degToCompass(dir)}</div></div>
         <div class="metric"><div class="metric-label">Gusts</div><div class="metric-value">${gusts} <span class="metric-unit">km/h</span></div></div>
         <div class="metric"><div class="metric-label">Rain chance</div><div class="metric-value">${rain}<span class="metric-unit">%</span></div></div>
+        <div class="metric"><div class="metric-label">Temperature</div><div class="metric-value">${temp ?? '&ndash;'}<span class="metric-unit">&deg;C</span></div>${temp != null && temp <= 5 ? '<div class="metric-sub">Cold: expect shorter battery life</div>' : ''}</div>
       </div>
+      ${outlookHTML(outlook)}
       <p class="timestamp">${esc(src)} &middot; ${nowTime()}</p>`;
   tryStatus();
+}
+
+// V4.5: next-hours table; same thresholds as the GO / CAUTION / NO-GO status
+function outlookHTML(rows) {
+  if (!rows || rows.length < 2) return '';
+  const cls = (v, ca, no) => v == null ? '' : v > no ? 'no' : v > ca ? 'ca' : '';
+  const cell = (v, ca, no, unit='') => `<td class="${ca==null ? '' : cls(v,ca,no)}">${v == null ? '&ndash;' : v + unit}</td>`;
+  const row = (lbl, key, ca, no, unit) => `<tr><td class="rowlbl">${lbl}</td>${rows.map(r=>cell(r[key],ca,no,unit)).join('')}</tr>`;
+  return `<table class="outlook">
+    <tr><th class="rowlbl">Next hours</th>${rows.map(r=>`<th>${r.hour}h</th>`).join('')}</tr>
+    ${row('Wind', 'wind', 25, 40)}
+    ${row('Gusts', 'gusts', 35, 50)}
+    ${row('Rain', 'rain', 30, 60, '%')}
+    ${row('Temp', 'temp', null, null, '°')}
+  </table>`;
 }
 
 // V4: two queries.
