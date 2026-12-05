@@ -154,6 +154,14 @@ body { background: var(--bg-app); transition: background .25s; }
 .zone-name   { font-size: 13px; font-weight: 500; color: var(--text-primary); }
 .zone-detail { font-size: 12px; color: var(--text-secondary); margin-top: 2px; }
 .clear-msg   { font-size: 14px; color: var(--clear-color); padding: 4px 0; }
+/* zone severity tags (V4) */
+.zone-sub    { font-size: 11px; font-weight: 600; color: var(--text-secondary); text-transform: uppercase; letter-spacing: .05em; margin: 10px 0 2px; }
+.zone-sub:first-of-type { margin-top: 0; }
+.zone-tag    { display: inline-block; font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 4px; margin-right: 6px; vertical-align: 1px; }
+.zone-tag.red    { background: var(--no-bg); color: var(--no-label); border: 0.5px solid var(--no-border); }
+.zone-tag.yellow { background: var(--ca-bg); color: var(--ca-label); border: 0.5px solid var(--ca-border); }
+.zone-tag.info   { background: var(--idle-bg); color: var(--text-secondary); border: 0.5px solid var(--idle-border); }
+.zone-detail a { color: #60a5fa; }
 
 /* ── DABS ── */
 .dabs-btn { display: block; text-align: center; padding: 11px 12px; font-size: 13px; font-weight: 600; color: #fff; background: #1565c0; border-radius: 8px; text-decoration: none; margin-bottom: 8px; }
@@ -230,7 +238,7 @@ body { background: var(--bg-app); transition: background .25s; }
   </div>
 
   <div class="card" id="airspace-card">
-    <div class="card-title">Airspace &mdash; 5km radius</div>
+    <div class="card-title">Airspace &mdash; your point + 2 km</div>
     <div class="msg">Tap check to load airspace data</div>
   </div>
 
@@ -241,7 +249,7 @@ body { background: var(--bg-app); transition: background .25s; }
     <p class="timestamp">Always verify manually before flying. Things change.</p>
   </div>
 
-  <p class="disclaimer">Weather: MeteoSwiss ICON via Open-Meteo &middot; Airspace: geo.admin.ch (BAZL)<br>Do confirm with official sources.</p>
+  <p class="disclaimer">Weather: <span id="wx-src">MeteoSwiss ICON-CH via Open-Meteo</span> &middot; Airspace: geo.admin.ch (BAZL)<br>Do confirm with official sources.</p>
 </div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
@@ -357,8 +365,28 @@ function lon() { return parseFloat(document.getElementById('inp-lon').value); }
 function nowTime() { return new Date().toLocaleTimeString('en-CH',{hour:'2-digit',minute:'2-digit'}); }
 function degToCompass(d) { return ['N','NE','E','SE','S','SW','W','NW'][Math.round(d/45)%8]; }
 
-function polyColors() {
-  return html.dataset.theme === 'dark'
+// V4: escape any text that comes from an API before it goes into innerHTML
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+// V4: fetch that fails loudly on HTTP errors instead of parsing an error page
+async function getJSON(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  return res.json();
+}
+
+// V4: polygon colour now follows zone severity (red = no-go, amber = caution, grey = info)
+function polyColors(level) {
+  const dark = html.dataset.theme === 'dark';
+  if (level === 'yellow') return dark
+    ? { color:'#fbbf24', fillColor:'#78350f', fillOpacity:.35, weight:2 }
+    : { color:'#e65100', fillColor:'#ffe082', fillOpacity:.30, weight:2 };
+  if (level === 'info') return dark
+    ? { color:'#64748b', fillColor:'#334155', fillOpacity:.25, weight:1.5, dashArray:'4 4' }
+    : { color:'#888',    fillColor:'#ddd',    fillOpacity:.25, weight:1.5, dashArray:'4 4' };
+  return dark
     ? { color:'#f87171', fillColor:'#7f1d1d', fillOpacity:.45, weight:2 }
     : { color:'#c62828', fillColor:'#ef9a9a', fillOpacity:.35, weight:2 };
 }
@@ -370,21 +398,54 @@ function redrawZones() {
   drawZonePolygons(zones);
 }
 
+// V4: BAZL zone_restriction_id → app severity.
+// Codes seen live: REQ_AUTHORISATION.MTOM_FROM / .MTOM_ALL / .CTR (BAZL docs also list PROHIBITED, CONDITIONAL, NO_RESTRICTION).
+function classifyZone(a) {
+  const id = String(a.zone_restriction_id || '').toUpperCase();
+  const lower = parseFloat(a.air_vol_lower_limit);
+  if (id.startsWith('PROHIBITED')) return 'red';
+  if (/^REQ_AUTHORI[SZ]ATION/.test(id)) {
+    // restriction only starts at/above the 120 m open-category ceiling (e.g. CTR) → caution, not no-go
+    if (!isNaN(lower) && lower >= 120) return 'yellow';
+    return 'red';
+  }
+  if (id.startsWith('CONDITIONAL')) return 'yellow';
+  if (id.startsWith('NO_RESTRICTION')) return 'info';
+  return 'yellow'; // unknown code → fail safe to caution
+}
+
+function zoneInfo(r) {
+  const a = r.attributes || {};
+  return {
+    id:     r.featureId ?? r.id ?? a.id,
+    name:   a.zone_name_en || a.zone_name_de || 'Restriction zone',
+    reason: (a.zone_reason_id || '').replace(/_/g,' '),
+    code:   a.zone_restriction_id || '',
+    text:   a.zone_restriction_en || a.zone_restriction_de || '',
+    msg:    a.zone_message_en || a.zone_message_de || '',
+    lower:  a.air_vol_lower_limit, lowerRef: a.air_vol_lower_vref || '',
+    temp:   a.time_permanent && a.time_permanent !== 'Yes',
+    auth:   a.auth_name_en || a.auth_name_de || '',
+    authUrl:a.auth_url_en || a.auth_url_de || '',
+    level:  classifyZone(a)
+  };
+}
+
 function drawZonePolygons(zoneList) {
-  zoneList.forEach(r => {
-    const geo = r.geometry, a = r.attributes;
-    const name        = a.zone_name_en || a.bezeichnung || a.name || 'Restriction zone';
-    const reason      = (a.zone_reason_id || '').replace(/_/g,' ');
-    const restriction = a.zone_restriction_id || '';
-    const desc        = a.zone_restriction_en || a.einschraenkung || a.beschreibung || '';
+  // draw info first, red last so the most severe zone sits on top
+  const order = { info:0, yellow:1, red:2 };
+  const eff = r => r._here ? r._z.level : 'info'; // nearby-only zones are drawn as info
+  [...zoneList].sort((p,q) => order[eff(p)] - order[eff(q)]).forEach(r => {
+    const geo = r.geometry, z = r._z;
+    const level = eff(r);
     if (geo && geo.rings) {
       geo.rings.forEach(ring => {
         const latlngs = ring.map(([x,y]) => [y,x]);
-        const poly = L.polygon(latlngs, polyColors()).addTo(map).on('click', e => {
+        const poly = L.polygon(latlngs, polyColors(level)).addTo(map).on('click', e => {
           L.DomEvent.stopPropagation(e);
-          document.getElementById('zp-name').textContent   = name;
-          document.getElementById('zp-reason').textContent = [reason,restriction].filter(Boolean).join(' · ');
-          document.getElementById('zp-desc').textContent   = desc;
+          document.getElementById('zp-name').textContent   = z.name;
+          document.getElementById('zp-reason').textContent = [z.reason, z.code].filter(Boolean).join(' · ');
+          document.getElementById('zp-desc').textContent   = [z.text, z.msg, z.auth ? 'Authority: ' + z.auth : ''].filter(Boolean).join(' ');
           document.getElementById('zone-panel').style.display = 'block';
         });
         zoneLayers.push(poly);
@@ -402,74 +463,136 @@ function runChecks() {
   loadWeather(); loadAirspace();
 }
 
+// V4: MeteoSwiss ICON-CH first, DWD ICON as fallback; the label shows which one actually answered
+const WX_MODELS = [
+  { id:'meteoswiss_icon_seamless', label:'MeteoSwiss ICON-CH via Open-Meteo' },
+  { id:'icon_seamless',            label:'DWD ICON via Open-Meteo (fallback)' }
+];
+
+async function fetchWeather(model) {
+  const url=`https://api.open-meteo.com/v1/forecast?latitude=${lat()}&longitude=${lon()}&hourly=wind_speed_10m,wind_direction_10m,wind_gusts_10m,precipitation_probability&wind_speed_unit=kmh&models=${model}&forecast_days=1&timezone=Europe%2FZurich`;
+  const d=await getJSON(url);
+  const h=new Date().getHours();
+  const idx=Math.max(0,d.hourly.time.findIndex(t=>parseInt(t.slice(11,13))===h));
+  const raw={
+    wind: d.hourly.wind_speed_10m?.[idx],
+    gusts:d.hourly.wind_gusts_10m?.[idx],
+    dir:  d.hourly.wind_direction_10m?.[idx],
+    rain: d.hourly.precipitation_probability?.[idx]
+  };
+  if (Object.values(raw).some(v => v == null || isNaN(v))) throw new Error('missing values from ' + model);
+  return { wind:Math.round(raw.wind), gusts:Math.round(raw.gusts), dir:Math.round(raw.dir), rain:Math.round(raw.rain) };
+}
+
 async function loadWeather() {
   const card = document.getElementById('weather-card');
   card.innerHTML = '<div class="card-title">Weather</div><div class="msg">Loading&hellip;</div>';
-  try {
-    const url=`https://api.open-meteo.com/v1/forecast?latitude=${lat()}&longitude=${lon()}&hourly=windspeed_10m,winddirection_10m,windgusts_10m,precipitation_probability&windspeed_unit=kmh&models=icon_seamless&forecast_days=1&timezone=Europe%2FZurich`;
-    const d=await (await fetch(url)).json();
-    const h=new Date().getHours();
-    const idx=Math.max(0,d.hourly.time.findIndex(t=>parseInt(t.slice(11,13))===h));
-    const wind=Math.round(d.hourly.windspeed_10m[idx]);
-    const gusts=Math.round(d.hourly.windgusts_10m[idx]);
-    const dir=Math.round(d.hourly.winddirection_10m[idx]);
-    const rain=Math.round(d.hourly.precipitation_probability[idx]);
-    wx={wind,gusts,rain};
-    card.innerHTML=`
+  let res=null, src=null;
+  for (const m of WX_MODELS) {
+    try { res = await fetchWeather(m.id); src = m.label; break; }
+    catch(e) { console.warn('[HelvetiDrone] weather model failed:', m.id, e); }
+  }
+  if (!res) {
+    card.innerHTML='<div class="card-title">Weather</div><div class="err">Failed to load weather. Check your connection.</div>';
+    return;
+  }
+  const {wind,gusts,dir,rain}=res;
+  wx={wind,gusts,rain};
+  document.getElementById('wx-src').textContent = src;
+  card.innerHTML=`
       <div class="card-title">Weather</div>
       <div class="metric-grid">
         <div class="metric"><div class="metric-label">Wind</div><div class="metric-value">${wind} <span class="metric-unit">km/h</span></div><div class="metric-sub">${degToCompass(dir)}</div></div>
         <div class="metric"><div class="metric-label">Gusts</div><div class="metric-value">${gusts} <span class="metric-unit">km/h</span></div></div>
         <div class="metric"><div class="metric-label">Rain chance</div><div class="metric-value">${rain}<span class="metric-unit">%</span></div></div>
       </div>
-      <p class="timestamp">MeteoSwiss ICON via Open-Meteo &middot; ${nowTime()}</p>`;
-    tryStatus();
-  } catch(e) {
-    card.innerHTML='<div class="card-title">Weather</div><div class="err">Failed to load weather. Check your connection.</div>';
-  }
+      <p class="timestamp">${esc(src)} &middot; ${nowTime()}</p>`;
+  tryStatus();
+}
+
+// V4: two queries.
+//  A) exact point (tolerance=0)  → decides GO / CAUTION / NO-GO
+//  B) 2 km search radius         → context only, drawn grey on the map
+// Radius uses the geo.admin documented trick: mapExtent=0,0,100,100 + imageDisplay=100,100,100 → tolerance is in metres.
+const NEARBY_M = 2000;
+const AIR_TITLE = '<div class="card-title">Airspace &mdash; your point + 2 km</div>';
+
+function identifyUrl(la, lo, tol) {
+  return `https://api3.geo.admin.ch/rest/services/api/MapServer/identify?geometry=${lo},${la}&geometryType=esriGeometryPoint&layers=all:ch.bazl.einschraenkungen-drohnen&mapExtent=0,0,100,100&imageDisplay=100,100,100&tolerance=${tol}&sr=4326&lang=en&returnGeometry=true`;
+}
+
+function zoneItemHTML(z, showTag) {
+  const tagTxt = { red:'NO-GO', yellow:'CAUTION', info:'INFO' }[z.level];
+  const tag = showTag ? `<span class="zone-tag ${z.level}">${tagTxt}</span>` : '';
+  const extra = [];
+  if (z.lower != null && z.lower !== '') extra.push(`From ${esc(z.lower)} m ${esc(z.lowerRef)}`.trim());
+  if (z.temp) extra.push('Temporary zone');
+  const auth = z.auth
+    ? (z.authUrl ? `Authority: <a href="${esc(z.authUrl)}" target="_blank" rel="noopener">${esc(z.auth)}</a>` : `Authority: ${esc(z.auth)}`)
+    : '';
+  const detail = [esc(z.text), extra.join(' · '), auth].filter(Boolean).join('<br>');
+  return `<div class="zone-item"><div class="zone-name">${tag}${esc(z.name)}</div>${detail?`<div class="zone-detail">${detail}</div>`:''}</div>`;
 }
 
 async function loadAirspace() {
   const card=document.getElementById('airspace-card');
-  card.innerHTML='<div class="card-title">Airspace &mdash; 5km radius</div><div class="msg">Loading&hellip;</div>';
+  card.innerHTML=AIR_TITLE+'<div class="msg">Loading&hellip;</div>';
+  const la=lat(), lo=lon();
+  let here;
   try {
-    const d=0.05,la=lat(),lo=lon();
-    const url=`https://api3.geo.admin.ch/rest/services/api/MapServer/identify?geometry=${lo},${la}&geometryType=esriGeometryPoint&layers=all:ch.bazl.einschraenkungen-drohnen&mapExtent=${lo-d},${la-d},${lo+d},${la+d}&imageDisplay=1000,1000,96&tolerance=150&sr=4326&lang=en`;
-    const data=await (await fetch(url)).json();
-    zones=data.results||[];
-    drawZonePolygons(zones);
-    if(zoneLayers.length>0) map.fitBounds(L.featureGroup(zoneLayers).getBounds().pad(.2));
-    if(zones.length===0){
-      card.innerHTML=`<div class="card-title">Airspace &mdash; 5km radius</div><div class="clear-msg">No restrictions found at this location</div><p class="timestamp">geo.admin.ch (BAZL) &middot; ${nowTime()}</p>`;
-    } else {
-      const items=zones.map(r=>{
-        const a=r.attributes;
-        const name=a.bezeichnung||a.name||a.layerBodId||'Restriction zone';
-        const detail=a.einschraenkung||a.restriction||a.beschreibung||'';
-        return `<div class="zone-item"><div class="zone-name">${name}</div>${detail?`<div class="zone-detail">${detail}</div>`:''}</div>`;
-      }).join('');
-      card.innerHTML=`<div class="card-title">Airspace &mdash; 5km radius</div>${items}<p class="timestamp">geo.admin.ch (BAZL) &middot; ${nowTime()}</p>`;
-    }
-    tryStatus();
+    here = (await getJSON(identifyUrl(la, lo, 0))).results || [];
   } catch(e) {
-    card.innerHTML='<div class="card-title">Airspace &mdash; 5km radius</div><div class="err">Failed to load airspace data. Check your connection.</div>';
+    console.warn('[HelvetiDrone] airspace point query failed:', e);
+    card.innerHTML=AIR_TITLE+'<div class="err">Failed to load airspace data. Check your connection.</div>';
+    return;
   }
+  // nearby is best-effort: if it fails we still have the point result
+  let near = [];
+  try { near = (await getJSON(identifyUrl(la, lo, NEARBY_M))).results || []; }
+  catch(e) { console.warn('[HelvetiDrone] airspace nearby query failed:', e); }
+
+  const key = r => r.featureId ?? r.id ?? JSON.stringify(r.attributes);
+  const hereKeys = new Set(here.map(key));
+  here.forEach(r => { r._z = zoneInfo(r); r._here = true; });
+  const nearOnly = near.filter(r => !hereKeys.has(key(r)));
+  nearOnly.forEach(r => { r._z = zoneInfo(r); r._here = false; });
+  zones = [...here, ...nearOnly];
+
+  drawZonePolygons(zones);
+  // only auto-zoom when the zones fit a sensible view (big CTRs would zoom out too far)
+  if (zoneLayers.length>0) {
+    const b = L.featureGroup(zoneLayers).getBounds().pad(.2);
+    if (map.getBoundsZoom(b) >= 11) map.fitBounds(b);
+  }
+
+  const rank = { red:0, yellow:1, info:2 };
+  const hereSorted = here.map(r=>r._z).sort((p,q)=>rank[p.level]-rank[q.level]);
+  let body = '';
+  if (hereSorted.length===0) body += '<div class="clear-msg">No drone zones at this exact point</div>';
+  else body += '<div class="zone-sub">At your point</div>' + hereSorted.map(z=>zoneItemHTML(z,true)).join('');
+  if (nearOnly.length) body += '<div class="zone-sub">Nearby (within 2 km)</div>' + nearOnly.map(r=>zoneItemHTML(r._z,false)).join('');
+  card.innerHTML = `${AIR_TITLE}${body}<p class="timestamp">geo.admin.ch (BAZL) &middot; ${nowTime()}</p>`;
+  tryStatus();
 }
 
 function tryStatus() {
   if(!wx||zones===null) return;
   const{wind,gusts,rain}=wx;
-  const restricted=zones.length>0;
+  // V4: only zones at the exact point count, and only by their severity
+  const hereZ = zones.filter(r=>r._here).map(r=>r._z);
+  const redZ = hereZ.filter(z=>z.level==='red');
+  const yelZ = hereZ.filter(z=>z.level==='yellow');
   let cls='green',label='GO',reason='All clear for this location';
-  if(wind>40||gusts>50||rain>60||restricted){
+  if(wind>40||gusts>50||rain>60||redZ.length){
     cls='red';label='NO-GO';
-    if(restricted) reason=zones.length+' airspace restriction(s) at this location';
+    if(redZ.length) reason=esc(redZ[0].name)+': '+esc(redZ[0].text || 'permit required');
     else if(wind>40) reason='Wind too high: '+wind+' km/h';
     else if(gusts>50) reason='Gusts too high: '+gusts+' km/h';
     else reason='High rain probability: '+rain+'%';
-  } else if(wind>25||gusts>35||rain>30){
+  } else if(wind>25||gusts>35||rain>30||yelZ.length){
     cls='yellow';label='CAUTION';
-    if(wind>25) reason='Wind elevated: '+wind+' km/h';
+    if(yelZ.length) reason=esc(yelZ[0].name)+': '+esc(yelZ[0].text || 'conditions apply');
+    else if(wind>25) reason='Wind elevated: '+wind+' km/h';
     else if(gusts>35) reason='Gusts elevated: '+gusts+' km/h';
     else reason='Rain possible: '+rain+'%';
   }
