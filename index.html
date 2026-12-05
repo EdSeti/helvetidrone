@@ -103,6 +103,10 @@ body { background: var(--bg-app); transition: background .25s; }
 #zone-panel .zp-name   { font-size: 14px; font-weight: 600; color: var(--zp-name); margin-bottom: 4px; }
 #zone-panel .zp-reason { font-size: 12px; font-weight: 500; color: var(--zp-reason); text-transform: uppercase; letter-spacing: .04em; margin-bottom: 6px; }
 #zone-panel .zp-desc   { font-size: 12px; color: var(--zp-desc); line-height: 1.5; }
+#zone-panel.yellow { border-color: var(--ca-border); }
+#zone-panel.yellow .zp-name { color: var(--ca-label); }
+#zone-panel.info   { border-color: var(--border); }
+#zone-panel.info   .zp-name { color: var(--text-primary); }
 #zone-panel .zp-close  { float: right; font-size: 11px; color: var(--zp-close); cursor: pointer; margin-top: -2px; }
 
 /* ── Inputs ── */
@@ -211,6 +215,19 @@ body { background: var(--bg-app); transition: background .25s; }
     <button class="theme-btn" id="theme-btn" onclick="toggleTheme()" title="Toggle dark mode">🌙</button>
   </div>
 
+  <!-- V4.4: fill patterns for zones (CAUTION = yellow stripes, NO-GO = red stripes over red) -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <pattern id="hd-stripe-yellow" patternUnits="userSpaceOnUse" width="12" height="12" patternTransform="rotate(45)">
+        <rect width="12" height="12" fill="rgba(255,213,79,0.18)"/>
+        <rect width="5" height="12" fill="rgba(255,193,7,0.55)"/>
+      </pattern>
+      <pattern id="hd-stripe-red" patternUnits="userSpaceOnUse" width="12" height="12" patternTransform="rotate(45)">
+        <rect width="12" height="12" fill="rgba(229,57,53,0.30)"/>
+        <rect width="5" height="12" fill="rgba(198,40,40,0.55)"/>
+      </pattern>
+    </defs>
+  </svg>
   <div id="map"></div>
   <div id="zone-panel">
     <span class="zp-close" onclick="document.getElementById('zone-panel').style.display='none'">✕ close</span>
@@ -404,22 +421,13 @@ async function getJSON(url) {
 }
 
 // V4: polygon colour now follows zone severity (red = no-go, amber = caution, grey = info)
+// V4.4: NO-GO = red stripes + red outline, CAUTION = light yellow stripes + amber outline, INFO = thin grey outline.
+// Same look whether the zone is at your point or nearby (the list tells you which).
 function polyColors(level, nearby) {
-  const c = polyColorsBase(level);
-  // V4.3: nearby (not at your point) → same colour, dashed and lighter
-  return nearby ? {...c, dashArray:'6 5', fillOpacity: c.fillOpacity * 0.5} : c;
-}
-function polyColorsBase(level) {
   const dark = html.dataset.theme === 'dark';
-  if (level === 'yellow') return dark
-    ? { color:'#fbbf24', fillColor:'#78350f', fillOpacity:.35, weight:2 }
-    : { color:'#e65100', fillColor:'#ffe082', fillOpacity:.30, weight:2 };
-  if (level === 'info') return dark
-    ? { color:'#64748b', fillColor:'#334155', fillOpacity:.25, weight:1.5, dashArray:'4 4' }
-    : { color:'#888',    fillColor:'#ddd',    fillOpacity:.25, weight:1.5, dashArray:'4 4' };
-  return dark
-    ? { color:'#f87171', fillColor:'#7f1d1d', fillOpacity:.45, weight:2 }
-    : { color:'#c62828', fillColor:'#ef9a9a', fillOpacity:.35, weight:2 };
+  if (level === 'yellow') return { color: dark ? '#fbbf24' : '#f59e0b', weight:2, fillColor:'url(#hd-stripe-yellow)', fillOpacity:1 };
+  if (level === 'info')   return { color: dark ? '#64748b' : '#999', weight:1.5, fillColor: dark ? '#334155' : '#ddd', fillOpacity:.15 };
+  return { color: dark ? '#f87171' : '#c62828', weight:2.5, fillColor:'url(#hd-stripe-red)', fillOpacity:1 };
 }
 
 function redrawZones() {
@@ -438,7 +446,7 @@ function classifyZone(a) {
   if (/^REQ_AUTHORI[SZ]ATION/.test(id)) {
     // V4.3: zones that only restrict drones over 250 g (MTOM_FROM, CTR) don't apply to sub-250 g drones
     const over250Only = /\.(MTOM_FROM|CTR)\b/.test(id) || /more than 250\s*g/i.test(a.zone_restriction_en || '');
-    if (over250Only && isSub250()) return 'info';
+    if (over250Only && isSub250()) return 'yellow'; // V4.4: still an airport/CTR → caution, not hidden
     // restriction only starts at/above the 120 m open-category ceiling (e.g. CTR) → caution, not no-go
     const ref = String(a.air_vol_lower_vref || '').toUpperCase();
     const agl = ref === '' || ref.includes('AGL') || ref.includes('SFC'); // AMSL limits could sit below terrain → stay red
@@ -463,7 +471,10 @@ function zoneInfo(r) {
     temp:   a.time_permanent && a.time_permanent !== 'Yes',
     auth:   a.auth_name_en || a.auth_name_de || '',
     authUrl:/^https?:\/\//i.test(a.auth_url_en || a.auth_url_de || '') ? (a.auth_url_en || a.auth_url_de) : '',
-    level:  classifyZone(a)
+    level:  classifyZone(a),
+    // V4.4: explain why a "prohibited over 250 g" zone is only CAUTION for this drone
+    note:   isSub250() && (/\.(MTOM_FROM|CTR)\b/i.test(a.zone_restriction_id || '') || /more than 250\s*g/i.test(a.zone_restriction_en || ''))
+              ? 'Applies to drones over 250 g — yours is set to under 250 g' : ''
   };
 }
 
@@ -479,9 +490,10 @@ function drawZonePolygons(zoneList) {
         const latlngs = geo.rings.map(ring => ring.map(([x,y]) => [y,x]));
         const poly = L.polygon(latlngs, {...polyColors(level, !r._here), fillRule:'evenodd'}).addTo(map).on('click', e => {
           L.DomEvent.stopPropagation(e);
+          document.getElementById('zone-panel').className = level; // V4.4: red / yellow / info styling
           document.getElementById('zp-name').textContent   = z.name;
           document.getElementById('zp-reason').textContent = [z.reason, z.code].filter(Boolean).join(' · ');
-          document.getElementById('zp-desc').textContent   = [z.text, z.msg, z.auth ? 'Authority: ' + z.auth : ''].filter(Boolean).join(' ');
+          document.getElementById('zp-desc').textContent   = [z.text, z.note, z.msg, z.auth ? 'Authority: ' + z.auth : ''].filter(Boolean).join(' ');
           document.getElementById('zone-panel').style.display = 'block';
         });
         zoneLayers.push(poly);
@@ -590,6 +602,7 @@ function zoneItemHTML(z, showTag) {
   const extra = [];
   if (z.lower != null && z.lower !== '') extra.push(`From ${esc(z.lower)} m ${esc(z.lowerRef)}`.trim());
   if (z.temp) extra.push('Temporary zone');
+  if (z.note) extra.push(esc(z.note));
   const auth = z.auth
     ? (z.authUrl ? `Authority: <a href="${esc(z.authUrl)}" target="_blank" rel="noopener">${esc(z.auth)}</a>` : `Authority: ${esc(z.auth)}`)
     : '';
@@ -673,7 +686,7 @@ function tryStatus() {
   } else if(wind>25||gusts>35||rain>30||yelZ.length||closeRed){
     cls='yellow';label='CAUTION';
     if(closeRed) reason=esc(closeRed._z.name)+' (no-go) is '+Math.round(closeRed._d)+' m away';
-    else if(yelZ.length) reason=esc(yelZ[0].name)+': '+esc(yelZ[0].text || 'conditions apply');
+    else if(yelZ.length) reason=esc(yelZ[0].name)+': '+esc(yelZ[0].note || yelZ[0].text || 'conditions apply');
     else if(wind>25) reason='Wind elevated: '+wind+' km/h';
     else if(gusts>35) reason='Gusts elevated: '+gusts+' km/h';
     else reason='Rain possible: '+rain+'%';
