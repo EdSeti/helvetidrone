@@ -121,6 +121,13 @@ body { background: var(--bg-app); transition: background .25s; }
 .btn-row button { font-size: 13px; padding: 10px; cursor: pointer; width: 100%; border: none; border-radius: 8px; font-weight: 500; }
 .btn-gps   { background: #1a1a2e; color: #fff; }
 .btn-check { background: #1565c0; color: #fff; }
+/* V4.3: drone weight setting */
+.weight-row { display: flex; align-items: center; gap: 8px; margin: -6px 0 1rem; }
+.weight-row label { font-size: 11px; color: var(--text-secondary); white-space: nowrap; }
+.weight-row select {
+  flex: 1; font-size: 13px; padding: 8px; border-radius: 8px;
+  border: 1px solid var(--input-border); background: var(--input-bg); color: var(--text-primary);
+}
 
 /* ── Status ── */
 .status-box { border-radius: 12px; padding: 1.25rem 1rem; margin-bottom: 1rem; text-align: center; border: 0.5px solid transparent; transition: background .25s, border-color .25s; }
@@ -226,6 +233,13 @@ body { background: var(--bg-app); transition: background .25s; }
     <button class="btn-gps"   onclick="useGPS()">&#x2316; My location</button>
     <button class="btn-check" onclick="runChecks()">Check location</button>
   </div>
+  <div class="weight-row">
+    <label for="inp-weight">Drone weight</label>
+    <select id="inp-weight" onchange="onWeightChange()">
+      <option value="sub250">Under 250 grams</option>
+      <option value="over250">250 grams or more</option>
+    </select>
+  </div>
 
   <div class="status-box idle" id="status-box">
     <div class="status-label">&#8212;</div>
@@ -319,6 +333,7 @@ function swapTiles(mode) {
 
 // ── Map ──────────────────────────────────────────────────────
 let wx=null, zones=null, map=null, marker=null, zoneLayers=[];
+let runId=0, wxFailed=false, airFailed=false; // V4.2: runId drops stale responses after rapid map taps
 
 function initMap(la, lo) {
   const mode = html.dataset.theme === 'dark' ? 'dark' : 'light';
@@ -370,6 +385,17 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
+// V4.3: drone weight setting — default "Under 250 grams", remembered on this phone
+const WEIGHT_KEY = 'hd_weight';
+(function restoreWeight() {
+  try { const v = localStorage.getItem(WEIGHT_KEY); if (v) document.getElementById('inp-weight').value = v; } catch(e) {}
+})();
+function isSub250() { return document.getElementById('inp-weight').value === 'sub250'; }
+function onWeightChange() {
+  try { localStorage.setItem(WEIGHT_KEY, document.getElementById('inp-weight').value); } catch(e) {}
+  if (zones !== null || wx) runChecks(); // re-grade zones for the new weight
+}
+
 // V4: fetch that fails loudly on HTTP errors instead of parsing an error page
 async function getJSON(url) {
   const res = await fetch(url);
@@ -378,7 +404,12 @@ async function getJSON(url) {
 }
 
 // V4: polygon colour now follows zone severity (red = no-go, amber = caution, grey = info)
-function polyColors(level) {
+function polyColors(level, nearby) {
+  const c = polyColorsBase(level);
+  // V4.3: nearby (not at your point) → same colour, dashed and lighter
+  return nearby ? {...c, dashArray:'6 5', fillOpacity: c.fillOpacity * 0.5} : c;
+}
+function polyColorsBase(level) {
   const dark = html.dataset.theme === 'dark';
   if (level === 'yellow') return dark
     ? { color:'#fbbf24', fillColor:'#78350f', fillOpacity:.35, weight:2 }
@@ -405,8 +436,13 @@ function classifyZone(a) {
   const lower = parseFloat(a.air_vol_lower_limit);
   if (id.startsWith('PROHIBITED')) return 'red';
   if (/^REQ_AUTHORI[SZ]ATION/.test(id)) {
+    // V4.3: zones that only restrict drones over 250 g (MTOM_FROM, CTR) don't apply to sub-250 g drones
+    const over250Only = /\.(MTOM_FROM|CTR)\b/.test(id) || /more than 250\s*g/i.test(a.zone_restriction_en || '');
+    if (over250Only && isSub250()) return 'info';
     // restriction only starts at/above the 120 m open-category ceiling (e.g. CTR) → caution, not no-go
-    if (!isNaN(lower) && lower >= 120) return 'yellow';
+    const ref = String(a.air_vol_lower_vref || '').toUpperCase();
+    const agl = ref === '' || ref.includes('AGL') || ref.includes('SFC'); // AMSL limits could sit below terrain → stay red
+    if (!isNaN(lower) && lower >= 120 && agl) return 'yellow';
     return 'red';
   }
   if (id.startsWith('CONDITIONAL')) return 'yellow';
@@ -426,7 +462,7 @@ function zoneInfo(r) {
     lower:  a.air_vol_lower_limit, lowerRef: a.air_vol_lower_vref || '',
     temp:   a.time_permanent && a.time_permanent !== 'Yes',
     auth:   a.auth_name_en || a.auth_name_de || '',
-    authUrl:a.auth_url_en || a.auth_url_de || '',
+    authUrl:/^https?:\/\//i.test(a.auth_url_en || a.auth_url_de || '') ? (a.auth_url_en || a.auth_url_de) : '',
     level:  classifyZone(a)
   };
 }
@@ -434,14 +470,14 @@ function zoneInfo(r) {
 function drawZonePolygons(zoneList) {
   // draw info first, red last so the most severe zone sits on top
   const order = { info:0, yellow:1, red:2 };
-  const eff = r => r._here ? r._z.level : 'info'; // nearby-only zones are drawn as info
+  const eff = r => r._z.level; // V4.3: nearby zones keep their severity colour (dashed)
   [...zoneList].sort((p,q) => order[eff(p)] - order[eff(q)]).forEach(r => {
     const geo = r.geometry, z = r._z;
     const level = eff(r);
     if (geo && geo.rings) {
-      geo.rings.forEach(ring => {
-        const latlngs = ring.map(([x,y]) => [y,x]);
-        const poly = L.polygon(latlngs, polyColors(level)).addTo(map).on('click', e => {
+      { // V4.2: one polygon per zone, rings together → Leaflet even-odd fill keeps holes empty
+        const latlngs = geo.rings.map(ring => ring.map(([x,y]) => [y,x]));
+        const poly = L.polygon(latlngs, {...polyColors(level, !r._here), fillRule:'evenodd'}).addTo(map).on('click', e => {
           L.DomEvent.stopPropagation(e);
           document.getElementById('zp-name').textContent   = z.name;
           document.getElementById('zp-reason').textContent = [z.reason, z.code].filter(Boolean).join(' · ');
@@ -449,12 +485,13 @@ function drawZonePolygons(zoneList) {
           document.getElementById('zone-panel').style.display = 'block';
         });
         zoneLayers.push(poly);
-      });
+      }
     }
   });
 }
 
 function runChecks() {
+  runId++; wxFailed=false; airFailed=false;
   wx=null; zones=null;
   zoneLayers.forEach(l => map.removeLayer(l));
   zoneLayers=[];
@@ -485,15 +522,19 @@ async function fetchWeather(model) {
 }
 
 async function loadWeather() {
+  const myRun = runId;
   const card = document.getElementById('weather-card');
   card.innerHTML = '<div class="card-title">Weather</div><div class="msg">Loading&hellip;</div>';
   let res=null, src=null;
   for (const m of WX_MODELS) {
     try { res = await fetchWeather(m.id); src = m.label; break; }
     catch(e) { console.warn('[HelvetiDrone] weather model failed:', m.id, e); }
+    if (myRun !== runId) return;
   }
+  if (myRun !== runId) return; // a newer check started while we waited
   if (!res) {
     card.innerHTML='<div class="card-title">Weather</div><div class="err">Failed to load weather. Check your connection.</div>';
+    wxFailed = true; tryStatus();
     return;
   }
   const {wind,gusts,dir,rain}=res;
@@ -512,13 +553,35 @@ async function loadWeather() {
 
 // V4: two queries.
 //  A) exact point (tolerance=0)  → decides GO / CAUTION / NO-GO
-//  B) 2 km search radius         → context only, drawn grey on the map
-// Radius uses the geo.admin documented trick: mapExtent=0,0,100,100 + imageDisplay=100,100,100 → tolerance is in metres.
+//  B) nearby search              → context only, drawn grey on the map
+// V4.1 fix: with sr=4326 geo.admin measures the tolerance in DEGREES, not metres
+// (tolerance=2000 returned zones from all over CH). Now: mapExtent=0,0,1,1 + imageDisplay=1000 → 0.001°/px,
+// tolerance 30 px = 0.03° (≈3.3 km N-S, ≈2.3 km E-W) as a coarse pre-filter, then exact 2 km check on-device.
 const NEARBY_M = 2000;
+const NEARBY_TOL_PX = 30;
+const NEAR_WARN_M = 500; // V4.3: NO-GO zone closer than this → CAUTION
 const AIR_TITLE = '<div class="card-title">Airspace &mdash; your point + 2 km</div>';
 
 function identifyUrl(la, lo, tol) {
-  return `https://api3.geo.admin.ch/rest/services/api/MapServer/identify?geometry=${lo},${la}&geometryType=esriGeometryPoint&layers=all:ch.bazl.einschraenkungen-drohnen&mapExtent=0,0,100,100&imageDisplay=100,100,100&tolerance=${tol}&sr=4326&lang=en&returnGeometry=true`;
+  return `https://api3.geo.admin.ch/rest/services/api/MapServer/identify?geometry=${lo},${la}&geometryType=esriGeometryPoint&layers=all:ch.bazl.einschraenkungen-drohnen&mapExtent=0,0,1,1&imageDisplay=1000,1000,96&tolerance=${tol}&sr=4326&lang=en&returnGeometry=true`;
+}
+
+// V4.1: shortest distance in metres from the point to a zone's polygon (0 if inside)
+function distToZoneM(la, lo, geo) {
+  if (!geo || !geo.rings) return Infinity;
+  const kx = 111320 * Math.cos(la * Math.PI / 180), ky = 110574; // metres per degree at this latitude
+  let inside = false, best = Infinity;
+  geo.rings.forEach(ring => {
+    for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+      const xi = (ring[i][0]-lo)*kx, yi = (ring[i][1]-la)*ky;
+      const xj = (ring[j][0]-lo)*kx, yj = (ring[j][1]-la)*ky;
+      if ((yi > 0) !== (yj > 0) && 0 < (xj-xi)*(0-yi)/(yj-yi) + xi) inside = !inside; // ray cast
+      const dx = xj-xi, dy = yj-yi, L2 = dx*dx + dy*dy;
+      const t = L2 ? Math.max(0, Math.min(1, -(xi*dx + yi*dy)/L2)) : 0;
+      best = Math.min(best, Math.hypot(xi + t*dx, yi + t*dy));
+    }
+  });
+  return inside ? 0 : best;
 }
 
 function zoneItemHTML(z, showTag) {
@@ -538,24 +601,37 @@ async function loadAirspace() {
   const card=document.getElementById('airspace-card');
   card.innerHTML=AIR_TITLE+'<div class="msg">Loading&hellip;</div>';
   const la=lat(), lo=lon();
+  const myRun = runId;
   let here;
   try {
     here = (await getJSON(identifyUrl(la, lo, 0))).results || [];
   } catch(e) {
+    if (myRun !== runId) return;
     console.warn('[HelvetiDrone] airspace point query failed:', e);
     card.innerHTML=AIR_TITLE+'<div class="err">Failed to load airspace data. Check your connection.</div>';
+    airFailed = true; tryStatus();
     return;
   }
+  if (myRun !== runId) return;
   // nearby is best-effort: if it fails we still have the point result
   let near = [];
-  try { near = (await getJSON(identifyUrl(la, lo, NEARBY_M))).results || []; }
+  try { near = (await getJSON(identifyUrl(la, lo, NEARBY_TOL_PX))).results || []; }
   catch(e) { console.warn('[HelvetiDrone] airspace nearby query failed:', e); }
+  if (myRun !== runId) return; // a newer check started while we waited
 
   const key = r => r.featureId ?? r.id ?? JSON.stringify(r.attributes);
   const hereKeys = new Set(here.map(key));
   here.forEach(r => { r._z = zoneInfo(r); r._here = true; });
-  const nearOnly = near.filter(r => !hereKeys.has(key(r)));
+  // V4.1: keep only zones whose edge is really within 2 km; sort closest first
+  const nearOnly = near
+    .filter(r => !hereKeys.has(key(r)))
+    .map(r => { r._d = distToZoneM(la, lo, r.geometry); return r; })
+    .filter(r => r._d <= NEARBY_M)
+    .sort((p,q) => p._d - q._d);
   nearOnly.forEach(r => { r._z = zoneInfo(r); r._here = false; });
+  // V4.2: if the on-device check says we're inside, treat it as "at your point"
+  nearOnly.filter(r => r._d === 0).forEach(r => { r._here = true; here.push(r); });
+  nearOnly.splice(0, nearOnly.length, ...nearOnly.filter(r => r._d > 0));
   zones = [...here, ...nearOnly];
 
   drawZonePolygons(zones);
@@ -570,18 +646,23 @@ async function loadAirspace() {
   let body = '';
   if (hereSorted.length===0) body += '<div class="clear-msg">No drone zones at this exact point</div>';
   else body += '<div class="zone-sub">At your point</div>' + hereSorted.map(z=>zoneItemHTML(z,true)).join('');
-  if (nearOnly.length) body += '<div class="zone-sub">Nearby (within 2 km)</div>' + nearOnly.map(r=>zoneItemHTML(r._z,false)).join('');
+  if (nearOnly.length) body += '<div class="zone-sub">Nearby (within 2 km)</div>' + nearOnly.map(r=>zoneItemHTML({...r._z, name: r._z.name + ' — ' + (r._d<1000 ? Math.round(r._d)+' m' : (r._d/1000).toFixed(1)+' km')},true)).join('');
   card.innerHTML = `${AIR_TITLE}${body}<p class="timestamp">geo.admin.ch (BAZL) &middot; ${nowTime()}</p>`;
   tryStatus();
 }
 
 function tryStatus() {
-  if(!wx||zones===null) return;
-  const{wind,gusts,rain}=wx;
+  // V4.2: don't leave the status on "Loading…" if one source failed
+  if ((!wx && !wxFailed) || (zones===null && !airFailed)) return;
+  if (airFailed && (wxFailed || !wx)) { setStatus('yellow','UNKNOWN','Could not load data. Check official sources.'); return; }
+  if (airFailed) { setStatus('yellow','CAUTION','Airspace data unavailable &mdash; check map.geo.admin.ch'); return; }
+  const{wind,gusts,rain}= wx || {wind:0,gusts:0,rain:0};
   // V4: only zones at the exact point count, and only by their severity
   const hereZ = zones.filter(r=>r._here).map(r=>r._z);
   const redZ = hereZ.filter(z=>z.level==='red');
   const yelZ = hereZ.filter(z=>z.level==='yellow');
+  // V4.3: a NO-GO zone whose edge is very close → caution (GPS error, drift, flying towards it)
+  const closeRed = zones.filter(r=>!r._here && r._z.level==='red' && r._d <= NEAR_WARN_M).sort((p,q)=>p._d-q._d)[0];
   let cls='green',label='GO',reason='All clear for this location';
   if(wind>40||gusts>50||rain>60||redZ.length){
     cls='red';label='NO-GO';
@@ -589,13 +670,15 @@ function tryStatus() {
     else if(wind>40) reason='Wind too high: '+wind+' km/h';
     else if(gusts>50) reason='Gusts too high: '+gusts+' km/h';
     else reason='High rain probability: '+rain+'%';
-  } else if(wind>25||gusts>35||rain>30||yelZ.length){
+  } else if(wind>25||gusts>35||rain>30||yelZ.length||closeRed){
     cls='yellow';label='CAUTION';
-    if(yelZ.length) reason=esc(yelZ[0].name)+': '+esc(yelZ[0].text || 'conditions apply');
+    if(closeRed) reason=esc(closeRed._z.name)+' (no-go) is '+Math.round(closeRed._d)+' m away';
+    else if(yelZ.length) reason=esc(yelZ[0].name)+': '+esc(yelZ[0].text || 'conditions apply');
     else if(wind>25) reason='Wind elevated: '+wind+' km/h';
     else if(gusts>35) reason='Gusts elevated: '+gusts+' km/h';
     else reason='Rain possible: '+rain+'%';
   }
+  if (wxFailed && cls==='green') { cls='yellow'; label='CAUTION'; reason='Weather unavailable &mdash; check before flying'; }
   setStatus(cls,label,reason);
 }
 
