@@ -582,7 +582,7 @@ function drawZonePolygons(zoneList) {
 }
 
 function runChecks() {
-  runId++; wxFailed=false; airFailed=false;
+  runId++; wxFailed=false; airFailed=false; groundElev=null; // V4.9: new pin → new ground height
   if (isFinite(lat()) && isFinite(lon())) { try { localStorage.setItem('hd_last_loc', JSON.stringify([lat(), lon()])); } catch(e) {} } // V4.5
   wx=null; zones=null;
   zoneLayers.forEach(l => map.removeLayer(l));
@@ -621,7 +621,8 @@ async function fetchWeather(model) {
       rain: r0(d.hourly.precipitation_probability?.[i]), temp: r0(d.hourly.temperature_2m?.[i]) });
   }
   return { wind:Math.round(raw.wind), gusts:Math.round(raw.gusts), dir:Math.round(raw.dir), rain:Math.round(raw.rain),
-           temp: r0(d.hourly.temperature_2m?.[idx]), outlook };
+           temp: r0(d.hourly.temperature_2m?.[idx]), outlook,
+           elev: (typeof d.elevation === 'number' && isFinite(d.elevation)) ? d.elevation : null }; // V4.9: 90 m DEM
 }
 
 // V4.7: wind at 120 m AGL (open-category ceiling). MeteoSwiss ICON-CH has 10 m only,
@@ -667,6 +668,8 @@ async function loadWeather() {
   const wind120 = w120 ? w120.speed : null;
   outlook.forEach(r => r.wind120 = w120 ? (w120.byTime[r.time] ?? null) : null);
   wx={wind,gusts,rain,wind120};
+  groundElev = res.elev; // V4.9: used to ignore DABS areas that start above drone height
+  renderDabs();          // V4.9: refresh "above your flying height" notes now that we know the ground
   document.getElementById('wx-src').textContent = src;
   card.innerHTML=`
       <div class="card-title">Weather</div>
@@ -842,6 +845,22 @@ function tryStatus() {
 // ── V4.8: DABS decoder (data from Pihole4B via Tailscale) ──────────
 const DABS_URL = 'https://piholeraspi4b.taila63648.ts.net/dabs.json';
 let dabsDoc = null, dabsDay = 0, dabsLayers = [], dabsErr = null;
+let groundElev = null;            // V4.9: ground height at the pin (m AMSL, from Open-Meteo)
+const DRONE_CEIL_M = 120 + 30;    // V4.9: open-category ceiling + margin; areas starting higher are ignored
+
+// V4.9: lower limit of an area in m above sea level (GND → 0, FL → ≈ m), null if unknown
+function dabsLowerAMSL(e) {
+  if (!e.lower) return null;
+  if (/^(GND|SFC)$/.test(e.lower)) return 0;
+  const fl = e.lower.match(/FL\s?(\d+)/); if (fl) return +fl[1] * 100 * 0.3048;
+  return (typeof e.lower_m === 'number') ? e.lower_m : null;
+}
+// true only if we KNOW the area starts above where a drone can fly here (unknown → false = stay cautious)
+function dabsAboveDrone(e) {
+  const low = dabsLowerAMSL(e);
+  if (low == null || low === 0 || groundElev == null) return false;
+  return low > groundElev + DRONE_CEIL_M;
+}
 
 // NOTAM shorthand → plain English (longest phrases first). Unknown words are left as they are.
 const DABS_ABBR = [
@@ -858,24 +877,29 @@ const DABS_ABBR = [
   ['UA','drone'], ['UAS','drones'], ['RPAS','drones'], ['OBST','obstacle'], ['LGT','lit'], ['U/S','out of service'],
   ['RWY','runway'], ['AD','aerodrome'], ['GND','ground'], ['SFC','surface'], ['AMSL','above sea level'],
   ['AGL','above ground'], ['UNL','unlimited'], ['DLY','daily'], ['SR','sunrise'], ['SS','sunset'],
+  ['MIL OFF','MIL_OFF'], // V4.9: meaning not confirmed → left as published (placeholder stops "MIL" expanding)
+  ['FLW','following'], ['TRG','training'], // V4.9.1
+  ['FRNG','firing'], ['MIL UAV','military drones'], ['UAV','drone'], ['WX','weather'], ['PSN LGT','position light'], // V4.9
   ['FREQ','frequency'], ['PSN','position'], ['HGT','height'], ['ELEV','elevation'], ['NM','nautical miles'],
   ['ESTABLISHED','set up'], ['SER','service'], ['EMERG','emergency'], ['INTENSE','heavy']
 ].sort((a,b) => b[0].length - a[0].length);
 
 function decodeNotam(t, keepNames) {
   // drop long coordinate lists — they're drawn on the map instead
-  let s = ' ' + t.replace(/(\d{6}[NS]\s?\d{7}[EW]\s*){2,}/g, '[area on map] ').replace(/\(\d{6}[NS]\d{7}[EW] RADIUS ([\d.]+)NM\)/g, '') + ' ';
+  let s = ' ' + t.replace(/\s!(?=\s)/g, ' ') /* V4.9.1: "!" = skyguide's change marker, not text */
+    .replace(/(\d{6}[NS]\s?\d{7}[EW]\s*){2,}/g, '[area on map] ').replace(/\(\d{6}[NS]\d{7}[EW] RADIUS ([\d.]+)NM\)/g, '') + ' ';
   for (const [a, b] of DABS_ABBR) {
     const re = new RegExp('(^|[\\s,.(:])' + a.replace(/[.*+?^${}()|[\]\\/-]/g, '\\$&') + '(?=[\\s,.):]|$)', 'g');
     s = s.replace(re, (m, p) => p + b);
   }
   s = s.trim().toLowerCase().replace(/\s+/g, ' ').replace(/\s+([.,])/g, '$1');
   // put names back in proper case (lower-casing the NOTAM "shouting" would flatten them)
-  for (const w of ['HEMS', 'ATC', 'VFR', 'IFR', 'UTC', ...(keepNames || [])]) {
-    const proper = (/^[A-Z]{2,5}$/.test(w) || /\d/.test(w)) ? w : w.charAt(0).toUpperCase() + w.slice(1).toLowerCase();
+  const ACRO = ['HEMS', 'ATC', 'VFR', 'IFR', 'UTC', 'UAS', 'GEN'];
+  for (const w of [...ACRO, ...(keepNames || [])]) {
+    const proper = (ACRO.includes(w) || /\d/.test(w)) ? w : w.charAt(0).toUpperCase() + w.slice(1).toLowerCase();
     s = s.replace(new RegExp('\\b' + w.toLowerCase() + '\\b', 'g'), proper);
   }
-  s = s.replace(/\bswitzerland\b/g, 'Switzerland');
+  s = s.replace(/\bswitzerland\b/g, 'Switzerland').replace(/mil_off/gi, 'MIL OFF').replace(/\bfl(\d{2,3})\b/g, 'FL$1');
   return s.replace(/(^|[.!?]\s+)([a-z])/g, (m, p, c) => p + c.toUpperCase());
 }
 
@@ -885,7 +909,10 @@ function dabsNames(e) {
   if (m) { if (m[1]) n.push(m[1]); n.push(m[2]); }
   for (const x of e.text.matchAll(/\bLS[A-Z]\d+[A-Z]?\b/g)) n.push(x[0]); // area codes like LSD12
   for (const x of e.text.matchAll(/\b(?:AROUND|NEAR|AT|ON|OVER)\s+([A-ZÄÖÜ]{4,})\b/g)) n.push(x[1]);
-  return n.filter(w => !/^(THE|AREA|GROUND|REQUEST)$/.test(w));
+  // V4.9.1: place lists like "TRG AREAS: CHAUX-DE-FONDS UZWIL ZUGERSEE …" (up to REF/SEE or "(")
+  const list = e.text.match(/AREAS?\s*:\s*([A-ZÄÖÜ!\-\s]+?)(?=\s+(?:REF|SEE)\b|\(|$)/);
+  if (list) list[1].split(/\s+/).forEach(w => { if (/^[A-ZÄÖÜ][A-ZÄÖÜ\-]{2,}$/.test(w)) n.push(w); });
+  return n.filter(w => !/^(THE|AREA|GROUND|REQUEST|LEAST|ALL|ANY|LEVEL|INFO|TOPIC|LEAST)$/.test(w));
 }
 
 function dabsTitle(e) {
@@ -965,7 +992,12 @@ function renderDabs() {
   const item = (e, onChart) => {
     const w = dabsWindows(day, e).map(x => fmtLocal(x.a) + '–' + fmtLocal(x.b)).join(', ');
     const dist = dabsDist(e);
-    const you = dist == null ? '' : dist === 0
+    const above = dabsAboveDrone(e); // V4.9
+    const you = dist == null ? '' : (dist === 0 && above)
+      ? `<div class="you out">✅ Above your flying height &mdash; starts ≈${Math.round(dabsLowerAMSL(e) - groundElev)} m above ground here</div>`
+      : (dist === 0 && !onChart && (e.radius_km || 0) >= 100)   // V4.9.1: 180 km "circle" = whole country, not a real area
+      ? `<div class="you in">⚠️ Nationwide notice &mdash; read the text to see if your area is listed</div>`
+      : dist === 0
       ? `<div class="you in">⛔ Your pin is inside this area</div>`
       : `<div class="you out">✅ Your pin is outside &mdash; ${dist < 1000 ? Math.round(dist)+' m' : (dist/1000).toFixed(1)+' km'} away</div>`;
     return `<div class="dabs-item">
@@ -982,7 +1014,7 @@ function renderDabs() {
   const gen = day.generated_utc ? ' &middot; generated ' + esc(day.generated_utc) + ' UTC' : '';
   box.innerHTML = `${tabs}<div class="dabs-meta">Version ${day.version}${gen}${dabsErr ? ' &middot; <b>offline &mdash; showing last loaded</b>' : ''}</div>
     ${shown || text ? shown + text : '<div class="clear-msg">No DABS entries for this day</div>'}
-    <p class="timestamp">Decoded automatically from skyguideDecoded automatically from the SHV/FSVL DABS archiversquo;s DABS (skybriefing.com) &mdash; always check the original.</p>`;
+    <p class="timestamp">Decoded automatically from skyguide&rsquo;s DABS (skybriefing.com) &mdash; always check the original.</p>`;
 }
 
 function drawDabs() {
@@ -1018,6 +1050,7 @@ function dabsHits() {
   for (const [list, onChart] of [[day.shown || [], true], [day.not_shown || [], false]]) {
     for (const e of list) {
       if (dabsDist(e) !== 0) continue;
+      if (dabsAboveDrone(e)) continue; // V4.9: e.g. FL130 military airspace over a 500 m valley
       const wins = dabsWindows(day, e);
       const cur = wins.find(w => nowT >= w.a && nowT <= w.b);
       const next = wins.find(w => nowT < w.a);
